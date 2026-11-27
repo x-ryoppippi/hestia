@@ -320,6 +320,10 @@ pub struct Manifest {
     pub packs: BTreeMap<PackHash, PackInfo>,
     /// Roots keyed by "branch-system", e.g. "main-x86_64-linux".
     pub roots: BTreeMap<String, Root>,
+    /// Packs a writer found unreadable, with when it dropped them (unix
+    /// seconds). A merge is a union, so without these a writer still holding
+    /// an older view would restore what another writer dropped.
+    pub gone_packs: BTreeMap<PackHash, u64>,
 }
 
 // Merge rules: concurrent CI jobs produce concurrent manifest versions;
@@ -443,7 +447,18 @@ fn merge_map<K: Ord, V>(
 
 impl Manifest {
     /// Merge another manifest into this one (see merge rules above).
-    pub fn merge(mut self, other: Manifest) -> Manifest {
+    pub fn merge(mut self, mut other: Manifest) -> Manifest {
+        merge_map(
+            &mut self.gone_packs,
+            std::mem::take(&mut other.gone_packs),
+            u64::max,
+        );
+        // Filter both sides before the location merge: it picks one
+        // location per chunk, and must pick among the readable ones.
+        self.forget_gone_packs();
+        other.gone_packs = self.gone_packs.clone();
+        other.forget_gone_packs();
+        other.gone_packs.clear();
         merge_map(&mut self.paths, other.paths, PathEntry::merge);
         merge_map(&mut self.chunks, other.chunks, ChunkLocation::merge);
         merge_map(&mut self.packs, other.packs, PackInfo::merge);
@@ -482,51 +497,40 @@ impl Manifest {
         visited
     }
 
-    /// Forget packs the cache cannot serve: the packs, every chunk location
-    /// inside them, and every path that needs one of those chunks. Returns
-    /// the dropped paths.
-    ///
-    /// Merging cannot express this: a merge keeps the union, so a writer
-    /// that knows a pack is gone must remove it from the base it commits on.
-    pub fn drop_packs(&mut self, gone: &BTreeSet<PackHash>) -> BTreeSet<PathHash> {
-        if gone.is_empty() {
-            return BTreeSet::new();
+    /// Remove the packs in `gone_packs` and every chunk location inside them.
+    /// Paths are kept: a path is only unservable if no other location of
+    /// its chunks survives, which [`Self::unservable_paths`] decides.
+    fn forget_gone_packs(&mut self) {
+        if self.gone_packs.is_empty() {
+            return;
         }
-        for pack in gone {
-            self.packs.remove(pack);
-        }
-        let mut lost: BTreeSet<ChunkHash> = BTreeSet::new();
-        self.chunks.retain(|hash, location| {
-            let keep = !gone.contains(&location.pack);
-            if !keep {
-                lost.insert(*hash);
-            }
-            keep
-        });
-        if lost.is_empty() {
-            return BTreeSet::new();
-        }
-        let dropped: BTreeSet<PathHash> = self
-            .paths
+        let gone = &self.gone_packs;
+        self.packs.retain(|pack, _| !gone.contains_key(pack));
+        self.chunks
+            .retain(|_, location| !gone.contains_key(&location.pack));
+    }
+
+    /// Paths with a chunk that has no location in a known pack: listed, but
+    /// impossible to serve.
+    pub fn unservable_paths(&self) -> BTreeSet<PathHash> {
+        self.paths
             .iter()
             .filter(|(_, entry)| {
                 crate::chunker::flatten_tree(&entry.tree)
                     .iter()
                     .any(|(_, node)| match node {
-                        FileSystemObject::Regular(regular) => regular
-                            .contents
-                            .chunks
-                            .iter()
-                            .any(|chunk| lost.contains(chunk)),
+                        FileSystemObject::Regular(regular) => {
+                            regular.contents.chunks.iter().any(|chunk| {
+                                self.chunks
+                                    .get(chunk)
+                                    .is_none_or(|location| !self.packs.contains_key(&location.pack))
+                            })
+                        }
                         _ => false,
                     })
             })
             .map(|(hash, _)| *hash)
-            .collect();
-        for path in &dropped {
-            self.paths.remove(path);
-        }
-        dropped
+            .collect()
     }
 
     /// GC mark phase: bump `last_reachable` of every reachable path to `now`.
@@ -621,6 +625,10 @@ struct WireManifest {
     paths: BTreeMap<PathHash, PathEntry<WireChunkList>>,
     #[serde(default)]
     roots: BTreeMap<String, Root>,
+    #[serde(default)]
+    gone_pack_hashes: Blob,
+    #[serde(default)]
+    gone_pack_times: Vec<u64>,
 }
 
 /// Rebuild a tree with its file contents transformed by `f`.
@@ -733,6 +741,8 @@ impl Manifest {
                 .map(|(hash, info)| (pack_index[hash], info.clone()))
                 .collect(),
             roots: self.roots.clone(),
+            gone_pack_hashes: Blob(self.gone_packs.keys().flat_map(|hash| hash.0).collect()),
+            gone_pack_times: self.gone_packs.values().copied().collect(),
             ..WireManifest::default()
         };
 
@@ -880,11 +890,27 @@ impl Manifest {
             })
             .collect::<Result<BTreeMap<_, _>, Error>>()?;
 
+        if !wire.gone_pack_hashes.0.len().is_multiple_of(PackHash::LEN)
+            || wire.gone_pack_hashes.0.len() / PackHash::LEN != wire.gone_pack_times.len()
+        {
+            return Err(invalid("gone pack columns have differing lengths".into()));
+        }
+        let gone_packs = wire
+            .gone_pack_hashes
+            .0
+            .as_chunks::<{ PackHash::LEN }>()
+            .0
+            .iter()
+            .map(|bytes| Blake3Pack(*bytes))
+            .zip(wire.gone_pack_times)
+            .collect();
+
         Ok(Manifest {
             paths,
             chunks,
             packs,
             roots: wire.roots,
+            gone_packs,
         })
     }
 }
@@ -1442,17 +1468,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn drop_packs_forgets_their_chunks_and_dependent_paths() {
+    fn tombstone_fixture() -> (Manifest, PackHash, PackHash) {
         let gone_pack = PackHash::digest(b"gone");
         let kept_pack = PackHash::digest(b"kept");
-        let location = |pack| ChunkLocation {
-            pack,
-            offset: 0,
-            compressed_size: 1,
-            uncompressed_size: 1,
-            repacks_survived: 0,
-        };
         let info = PackInfo {
             size: 1,
             created: 0,
@@ -1464,30 +1482,82 @@ mod tests {
         // Path 1 has one chunk in each pack; path 2 lives in the kept pack.
         manifest.paths.insert(path_hash(1), sample_path_entry(1));
         manifest.paths.insert(path_hash(2), sample_path_entry(2));
-        manifest
-            .chunks
-            .insert(ChunkHash::digest([1, 1]), location(kept_pack));
-        manifest
-            .chunks
-            .insert(ChunkHash::digest([1, 2]), location(gone_pack));
-        manifest
-            .chunks
-            .insert(ChunkHash::digest([2, 1]), location(kept_pack));
-        manifest
-            .chunks
-            .insert(ChunkHash::digest([2, 2]), location(kept_pack));
+        for (chunk, pack) in [
+            ([1, 1], kept_pack),
+            ([1, 2], gone_pack),
+            ([2, 1], kept_pack),
+            ([2, 2], kept_pack),
+        ] {
+            manifest.chunks.insert(
+                ChunkHash::digest(chunk),
+                ChunkLocation {
+                    pack,
+                    offset: 0,
+                    compressed_size: 1,
+                    uncompressed_size: 1,
+                    repacks_survived: 0,
+                },
+            );
+        }
+        (manifest, gone_pack, kept_pack)
+    }
 
-        let dropped = manifest.drop_packs(&BTreeSet::from([gone_pack]));
+    #[test]
+    fn tombstones_win_over_a_writer_that_still_lists_the_pack() {
+        let (stale, gone_pack, kept_pack) = tombstone_fixture();
+        let tombstone = Manifest {
+            gone_packs: BTreeMap::from([(gone_pack, 100)]),
+            ..Manifest::new()
+        };
 
-        assert_eq!(dropped, BTreeSet::from([path_hash(1)]));
-        assert_eq!(manifest.packs.keys().collect::<Vec<_>>(), vec![&kept_pack]);
-        assert!(!manifest.chunks.contains_key(&ChunkHash::digest([1, 2])));
-        assert!(
-            manifest.chunks.contains_key(&ChunkHash::digest([1, 1])),
-            "chunks in surviving packs keep their location for dedup"
+        for merged in [
+            stale.clone().merge(tombstone.clone()),
+            tombstone.clone().merge(stale.clone()),
+        ] {
+            assert_eq!(merged.packs.keys().collect::<Vec<_>>(), vec![&kept_pack]);
+            assert!(!merged.chunks.contains_key(&ChunkHash::digest([1, 2])));
+            assert!(merged.chunks.contains_key(&ChunkHash::digest([1, 1])));
+            assert_eq!(merged.gone_packs, BTreeMap::from([(gone_pack, 100)]));
+            assert_eq!(
+                merged.unservable_paths(),
+                BTreeSet::from([path_hash(1)]),
+                "a path missing a chunk location cannot be served"
+            );
+        }
+    }
+
+    #[test]
+    fn tombstoned_location_never_shadows_a_readable_one() {
+        let (mut stale, gone_pack, kept_pack) = tombstone_fixture();
+        let chunk = ChunkHash::digest([1, 2]);
+        // The stale side prefers the dead location (more repacks survived).
+        stale.chunks.get_mut(&chunk).unwrap().repacks_survived = 9;
+        let mut fresh = Manifest {
+            gone_packs: BTreeMap::from([(gone_pack, 100)]),
+            ..Manifest::new()
+        };
+        fresh.chunks.insert(
+            chunk,
+            ChunkLocation {
+                pack: kept_pack,
+                offset: 7,
+                compressed_size: 1,
+                uncompressed_size: 1,
+                repacks_survived: 0,
+            },
         );
-        assert!(manifest.paths.contains_key(&path_hash(2)));
-        assert!(!manifest.paths.contains_key(&path_hash(1)));
+
+        let merged = stale.merge(fresh);
+        assert_eq!(merged.chunks[&chunk].pack, kept_pack);
+        assert!(merged.unservable_paths().is_empty());
+    }
+
+    #[test]
+    fn tombstones_round_trip_through_the_wire_format() {
+        let (mut manifest, gone_pack, _) = tombstone_fixture();
+        manifest.gone_packs.insert(gone_pack, 42);
+        let decoded = Manifest::decode(&manifest.encode().unwrap()).unwrap();
+        assert_eq!(decoded.gone_packs, manifest.gone_packs);
     }
 
     #[test]
@@ -1664,6 +1734,7 @@ mod tests {
                     chunks,
                     packs,
                     roots,
+                    gone_packs: BTreeMap::new(),
                 })
         }
 

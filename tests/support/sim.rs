@@ -210,9 +210,14 @@ impl SimCache {
         }
 
         if !builder.is_empty() {
-            let (pack, _) = upload_pack(&self.twirp, &self.http, builder.finish())
-                .await
-                .expect("pack upload");
+            let (pack, _) = upload_pack(
+                &self.twirp,
+                &self.http,
+                builder.finish(),
+                &Default::default(),
+            )
+            .await
+            .expect("pack upload");
             for (chunk, location) in pack.locations() {
                 delta.chunks.insert(chunk, location);
             }
@@ -301,9 +306,14 @@ impl SimCache {
         for chunk in &chunks {
             builder.add(chunk).expect("pack add");
         }
-        let (pack, _) = upload_pack(&self.twirp, &self.http, builder.finish())
-            .await
-            .expect("orphan pack upload");
+        let (pack, _) = upload_pack(
+            &self.twirp,
+            &self.http,
+            builder.finish(),
+            &Default::default(),
+        )
+        .await
+        .expect("orphan pack upload");
         pack.cache_key()
     }
 

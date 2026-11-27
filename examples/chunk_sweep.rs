@@ -247,6 +247,7 @@ async fn sweep(
                 chunks: chunks.clone(),
                 packs: packs.clone(),
                 roots: roots.clone(),
+                gone_packs: Default::default(),
             };
             std::fs::create_dir_all(dir).expect("create dump dir");
             let file = format!(
@@ -264,6 +265,7 @@ async fn sweep(
         chunks,
         packs,
         roots,
+        gone_packs: Default::default(),
     };
     let manifest_bytes = manifest.encode().expect("encode manifest").len();
 

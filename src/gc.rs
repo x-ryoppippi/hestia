@@ -236,6 +236,8 @@ pub struct GcPlan {
     /// still wants them. Keys that merely share the `pack-` prefix belong
     /// to other workflows and are never touched.
     pub orphan_keys: BTreeSet<String>,
+    /// Pack hashes tombstoned in the manifest; a repack must not reuse one.
+    pub retired_packs: BTreeSet<PackHash>,
 }
 
 impl GcPlan {
@@ -343,6 +345,7 @@ pub fn plan(
 ) -> GcPlan {
     let mut work = manifest.clone();
     let mut plan = GcPlan {
+        retired_packs: manifest.gone_packs.keys().copied().collect(),
         now,
         ..GcPlan::default()
     };
@@ -958,7 +961,7 @@ impl GcContext {
                         // giant pack.
                         if builder.compressed_size() >= self.policy.pack_target_size {
                             let full = std::mem::replace(&mut builder, PackBuilder::new());
-                            self.upload_repacked(full, job.tier, plan.now, &survived, &mut output)
+                            self.upload_repacked(full, job.tier, plan, &survived, &mut output)
                                 .await?;
                         }
                     }
@@ -967,7 +970,7 @@ impl GcContext {
             }
 
             if !builder.is_empty() {
-                self.upload_repacked(builder, job.tier, plan.now, &survived, &mut output)
+                self.upload_repacked(builder, job.tier, plan, &survived, &mut output)
                     .await?;
             }
             output.replaced.extend(sources_read);
@@ -980,12 +983,19 @@ impl GcContext {
         &self,
         builder: PackBuilder,
         tier: u8,
-        now: u64,
+        plan: &GcPlan,
         survived: &BTreeMap<ChunkHash, u32>,
         output: &mut RepackOutput,
     ) -> Result<(), Error> {
+        let now = plan.now;
         // A CAS no-op (pack already exists) is touched inside upload_pack.
-        let (pack, uploaded) = upload_pack(&self.twirp, &self.http, builder.finish()).await?;
+        let (pack, uploaded) = upload_pack(
+            &self.twirp,
+            &self.http,
+            builder.finish(),
+            &plan.retired_packs,
+        )
+        .await?;
         if uploaded {
             output.uploaded += pack.data.len() as u64;
         }

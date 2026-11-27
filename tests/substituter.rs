@@ -817,6 +817,59 @@ async fn drain_drops_missing_packs_it_cannot_push_again() {
 }
 
 #[tokio::test]
+async fn a_stale_writer_cannot_restore_a_dropped_pack() {
+    timed(async {
+        let Some(store) = ScratchStore::create() else {
+            return;
+        };
+        let lost = store.add_fixture("stale-lost", 99);
+        let other = store.add_fixture("stale-other", 101);
+
+        let fake = FakeGha::start().await;
+        let http = reqwest::Client::new();
+        let manifest = push_paths(&fake, &http, &store, &[&lost]).await;
+        let lost_pack = *manifest.packs.keys().next().expect("one pack uploaded");
+        // Another job started on this manifest and never needs the lost path.
+        let stale_view = ManifestStore::new();
+        stale_view.set_version(manifest, 1);
+
+        let substituter = RunningSubstituter::start(&fake, &http, &store).await;
+        fake.evict(&http, &pack_cache_key(&lost_pack)).await;
+        let response = substituter.narinfo(&http, &lost).await;
+        let narinfo = parse_narinfo(&response.text().await.unwrap());
+        assert_eq!(substituter.get(&http, &narinfo["URL"]).await.status(), 404);
+
+        let mut observer = pipeline_context(&fake, &http, store.database());
+        observer.publish = Some(substituter.manifest.clone());
+        observer
+            .run(
+                BTreeSet::new(),
+                substituter.access_log.snapshot(),
+                now_unix(),
+            )
+            .await
+            .expect("observer drain failed");
+
+        // The stale job drains later, merging its startup view back in.
+        let mut stale = pipeline_context(&fake, &http, store.database());
+        stale.run_id = Some("stale-run".to_string());
+        stale.publish = Some(stale_view);
+        stale
+            .run(to_path_set(&[&other]), BTreeSet::new(), now_unix())
+            .await
+            .expect("stale drain failed");
+
+        let committed = stale.load_manifest().await.unwrap();
+        assert!(!committed.packs.contains_key(&lost_pack));
+        assert!(committed.gone_packs.contains_key(&lost_pack));
+        assert!(!committed.paths.contains_key(&path_hash_of(&lost)));
+        assert!(committed.paths.contains_key(&path_hash_of(&other)));
+        assert!(committed.unservable_paths().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn eager_pack_verification_marks_evicted_packs_upfront() {
     timed(async {
         let Some(store) = ScratchStore::create() else {

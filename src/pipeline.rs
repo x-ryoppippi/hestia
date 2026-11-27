@@ -26,7 +26,7 @@ use crate::gha::Error as GhaError;
 use crate::gha::blob;
 use crate::gha::savemutable::SaveMutable;
 use crate::gha::twirp::{DownloadUrl, Reservation, TwirpClient};
-use crate::manifest::{Manifest, PackInfo, PathEntry, PathHash, Root};
+use crate::manifest::{Manifest, PackHash, PackInfo, PathEntry, PathHash, Root};
 use crate::pathinfo::{Error as PathInfoError, Lookup, PathInfo, StoreDatabase};
 use crate::protocol::DrainStats;
 use crate::refnorm::RefTable;
@@ -188,15 +188,22 @@ const UNREADABLE_PACK_RETRIES: u64 = 3;
 /// one that is reserved but was never finalized) while lookups from here
 /// miss it. Committing such a key would make the manifest claim data its
 /// readers cannot fetch, so the same chunks are re-uploaded under a salted
-/// key this ref can read instead.
+/// key this ref can read instead. A pack whose hash is in `retired` (a
+/// manifest tombstone) is salted before the first attempt.
 pub async fn upload_pack(
     twirp: &TwirpClient,
     http: &reqwest::Client,
     pack: chunker::Pack,
+    retired: &BTreeSet<PackHash>,
 ) -> Result<(chunker::Pack, bool), GhaError> {
     let original = pack;
     let mut pack = original.clone();
     let mut salt = 0;
+    while retired.contains(&pack.hash) {
+        salt += 1;
+        pack = original.salted(salt);
+    }
+    let first_salt = salt;
     loop {
         let key = pack.cache_key();
         match twirp.create_cache_entry(&key).await? {
@@ -211,10 +218,10 @@ pub async fn upload_pack(
                     blob::get(http, &url, Some(0..1)).await?;
                     return Ok((pack, false));
                 }
-                if salt == UNREADABLE_PACK_RETRIES {
+                if salt - first_salt == UNREADABLE_PACK_RETRIES {
                     return Err(GhaError::InvalidResponse(format!(
                         "pack key {key} exists but is not readable from this ref, \
-                         even after {salt} salted re-uploads"
+                         even after {UNREADABLE_PACK_RETRIES} salted re-uploads"
                     )));
                 }
                 salt += 1;
@@ -344,17 +351,32 @@ impl PipelineContext {
             Some(store) => store.versioned(),
             None => (0, Manifest::new()),
         };
-        // Packs this daemon could not read. Nothing listed in them counts as
-        // cached: their paths are pushed again, their chunks re-packed.
-        let gone = match &self.publish {
-            Some(store) => store.missing_packs(),
-            None => BTreeSet::new(),
+        // Packs this daemon could not read become tombstones in the commit,
+        // so no writer's merge restores them.
+        let tombstones = Manifest {
+            gone_packs: match &self.publish {
+                Some(store) => store
+                    .missing_packs()
+                    .into_iter()
+                    .map(|pack| (pack, now))
+                    .collect(),
+                None => BTreeMap::new(),
+            },
+            ..Manifest::new()
         };
         // `current` is the basis for every dedup decision below; the commit
         // at the end must include all of it (see the merge closure).
-        let mut current = loaded.merge(known);
-        let pruned = gone.iter().any(|pack| current.packs.contains_key(pack));
-        current.drop_packs(&gone);
+        let mut current = loaded.merge(known).merge(tombstones.clone());
+        // A path that cannot be served is not cached, whatever the manifest
+        // lists: it is pushed again if this run has it.
+        let unservable = current.unservable_paths();
+        let pruned = !unservable.is_empty();
+        for path in &unservable {
+            current.paths.remove(path);
+        }
+        // Pack keys are content addresses; one that was dropped as unreadable
+        // must not be committed again, so such a pack is stored salted.
+        let retired: BTreeSet<PackHash> = current.gone_packs.keys().copied().collect();
         // Reservation floor: never reserve at or below a version we have
         // already seen, even when commit-time lookups regress below it
         // (non-monotonic eventually consistent reads).
@@ -619,13 +641,15 @@ impl PipelineContext {
         };
 
         let upload_started = std::time::Instant::now();
+        let retired = &retired;
         let consumer = async {
             let pack_stream = futures_util::stream::unfold(pack_rx, |mut rx| async move {
                 rx.recv().await.map(|pack| (pack, rx))
             });
             pack_stream
                 .map(|pack| async move {
-                    let (mut pack, uploaded) = upload_pack(&self.twirp, &self.http, pack).await?;
+                    let (mut pack, uploaded) =
+                        upload_pack(&self.twirp, &self.http, pack, retired).await?;
                     // Only metadata is read after upload; dropping the blob
                     // here keeps peak memory bounded by the in-flight packs
                     // instead of growing with the drain's total compressed
@@ -684,11 +708,7 @@ impl PipelineContext {
         }
         delta.paths.extend(bumped);
 
-        // A pack stored again under its old key is readable now.
-        let gone: BTreeSet<_> = gone
-            .into_iter()
-            .filter(|pack| !delta.packs.contains_key(pack))
-            .collect();
+        delta = delta.merge(tombstones);
 
         if delta.paths.is_empty() && root_paths.is_empty() {
             // Everything was filtered out; nothing worth a manifest version.
@@ -740,12 +760,10 @@ impl PipelineContext {
             .save_with_floor(floor, |existing| {
                 // A corrupt base manifest is replaced, not merged with: the
                 // commit must not fail because of it (never crash CI).
-                let mut base = match existing {
+                let base = match existing {
                     Some(entry) => decode_manifest_or_empty(&entry.data),
                     None => Manifest::new(),
                 };
-                // Without this the merge would restore what `current` dropped.
-                base.drop_packs(&gone);
                 // `current` covers the gap when `existing` is a stale read:
                 // the commit must contain everything the dedup decisions
                 // above were based on. Merging anything less can drop a
@@ -753,7 +771,12 @@ impl PipelineContext {
                 // referencing chunks whose locations are missing (dangling,
                 // unservable, and never healed because later drains see the
                 // path as already stored).
-                let merged = base.merge(current.clone()).merge(delta.clone());
+                let mut merged = base.merge(current.clone()).merge(delta.clone());
+                // The tombstones took the dead locations; paths left without
+                // one are unservable and would only be skipped as cached.
+                for path in merged.unservable_paths() {
+                    merged.paths.remove(&path);
+                }
                 let encoded = merged
                     .encode()
                     .map_err(|err| GhaError::InvalidResponse(err.to_string()))?;
