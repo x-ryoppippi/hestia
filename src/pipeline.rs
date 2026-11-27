@@ -183,6 +183,10 @@ const UNREADABLE_PACK_RETRIES: u64 = 3;
 /// guard — without it, a concurrent GC could delete the pack before this
 /// writer commits the manifest referencing it (see docs/gc.als).
 ///
+/// A finalized upload is also looked up before it counts: a service can
+/// accept a finalize and still never serve the entry (Blacksmith did, for
+/// one of two packs one drain uploaded).
+///
 /// A key can exist without being readable from this ref: the cache service
 /// may refuse the reservation for an entry written from another scope (or
 /// one that is reserved but was never finalized) while lookups from here
@@ -204,35 +208,76 @@ pub async fn upload_pack(
         pack = original.salted(salt);
     }
     let first_salt = salt;
+    let mut unconfirmed_uploads = 0;
     loop {
         let key = pack.cache_key();
-        match twirp.create_cache_entry(&key).await? {
+        let uploaded = match twirp.create_cache_entry(&key).await? {
             Reservation::Created { upload_url } => {
                 twirp
                     .upload_and_finalize(http, &key, upload_url, pack.data.clone())
                     .await?;
+                true
+            }
+            Reservation::AlreadyExists => false,
+        };
+        // Lookups lag behind a finalize, so a fresh upload gets a few
+        // tries; an existing key is judged by one lookup.
+        let lookups = if uploaded { FRESH_PACK_LOOKUPS } else { 1 };
+        if let Some(url) = readable_url(twirp, &key, lookups).await? {
+            if !uploaded {
+                blob::get(http, &url, Some(0..1)).await?;
+            }
+            return Ok((pack, uploaded));
+        }
+        if uploaded {
+            unconfirmed_uploads += 1;
+            // Lag and loss look alike from here; a second unconfirmed upload
+            // is lag, and the substituter's miss detection heals a real loss.
+            if unconfirmed_uploads > 1 {
+                eprintln!("hestia: pack key {key} is not visible yet; trusting its finalize");
                 return Ok((pack, true));
             }
-            Reservation::AlreadyExists => {
-                if let DownloadUrl::Hit { url, .. } = twirp.get_download_url(&key, &[]).await? {
-                    blob::get(http, &url, Some(0..1)).await?;
-                    return Ok((pack, false));
-                }
-                if salt - first_salt == UNREADABLE_PACK_RETRIES {
-                    return Err(GhaError::InvalidResponse(format!(
-                        "pack key {key} exists but is not readable from this ref, \
-                         even after {UNREADABLE_PACK_RETRIES} salted re-uploads"
-                    )));
-                }
-                salt += 1;
-                eprintln!(
-                    "hestia: pack key {key} exists but is not readable from this ref; \
-                     re-uploading under a salted key"
-                );
-                pack = original.salted(salt);
+        }
+        if salt - first_salt == UNREADABLE_PACK_RETRIES {
+            return Err(GhaError::InvalidResponse(format!(
+                "pack key {key} is not readable from this ref, \
+                 even after {UNREADABLE_PACK_RETRIES} salted re-uploads"
+            )));
+        }
+        salt += 1;
+        eprintln!(
+            "hestia: pack key {key} is not readable from this ref{}; \
+             re-uploading under a salted key",
+            if uploaded {
+                " after its upload was finalized"
+            } else {
+                ""
             }
+        );
+        pack = original.salted(salt);
+    }
+}
+
+/// Lookups a just-finalized pack gets before it is judged lost, one
+/// [`FRESH_PACK_LOOKUP_DELAY`] apart.
+const FRESH_PACK_LOOKUPS: u32 = 5;
+const FRESH_PACK_LOOKUP_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The download URL of `key`, or `None` if `lookups` lookups all miss.
+async fn readable_url(
+    twirp: &TwirpClient,
+    key: &str,
+    lookups: u32,
+) -> Result<Option<String>, GhaError> {
+    for attempt in 1..=lookups {
+        if let DownloadUrl::Hit { url, .. } = twirp.get_download_url(key, &[]).await? {
+            return Ok(Some(url));
+        }
+        if attempt < lookups {
+            tokio::time::sleep(FRESH_PACK_LOOKUP_DELAY).await;
         }
     }
+    Ok(None)
 }
 
 /// Everything the pipeline needs to talk to the world.

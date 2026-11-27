@@ -371,6 +371,40 @@ async fn unreadable_pack_key_is_uploaded_again_under_a_salted_key() {
 }
 
 #[tokio::test]
+async fn acknowledged_but_lost_upload_is_uploaded_again() {
+    let Some(store) = ScratchStore::create() else {
+        return;
+    };
+    let fixture = store.add_fixture("lost-upload", 17);
+    let http = reqwest::Client::new();
+    let fake = FakeGha::start().await;
+    // The service accepts the first pack's finalize and never serves it.
+    fake.lose_finalized(&http, 1).await;
+
+    let stats = context(&fake, &http, store.database())
+        .run(to_path_set(&[&fixture]), BTreeSet::new(), now_unix())
+        .await
+        .expect("pipeline run failed");
+    assert_eq!(stats.pushed, 1);
+
+    let (_, manifest) = committed_manifest(&fake, &http).await.unwrap();
+    assert_all_chunks_locatable(&manifest);
+    let twirp = fake.twirp(&http);
+    for pack in manifest.packs.keys() {
+        assert!(
+            matches!(
+                twirp
+                    .get_download_url(&pack_cache_key(pack), &[])
+                    .await
+                    .unwrap(),
+                DownloadUrl::Hit { .. }
+            ),
+            "the committed pack must be the readable re-upload"
+        );
+    }
+}
+
+#[tokio::test]
 async fn upstream_signed_path_is_skipped() {
     // Hermetic upstream-filter test: a path signed with a key named like
     // cache.nixos.org's must be skipped; an unsigned path pushed alongside

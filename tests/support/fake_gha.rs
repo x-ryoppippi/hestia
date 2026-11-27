@@ -26,6 +26,9 @@
 //!   `n` lookups.
 //! * `POST /test/dead-sigs/{n}`: the next `n` signed URLs are minted
 //!   already expired (transfers on them get 403).
+//! * `POST /test/lose-finalized/{n}`: the next `n` finalized entries are
+//!   accepted (`ok: true`) and then never served, like an upload a cache
+//!   service acknowledges but does not keep.
 //! * `POST /test/exhaust-quota-after/{n}`: the next `n` CreateCacheEntry
 //!   calls succeed, every later one gets a `resource_exhausted` Twirp error
 //!   (the 10 GB repository cache quota is full).
@@ -101,6 +104,8 @@ struct Inner {
     /// Number of upcoming signed URLs that are minted already-expired
     /// (simulates a SAS URL that expires between issuance and use).
     dead_sigs_remaining: u64,
+    /// Number of upcoming finalized entries that are acknowledged and lost.
+    lose_finalized_remaining: u64,
 }
 
 impl Inner {
@@ -238,6 +243,10 @@ async fn twirp_finalize(State(state): State<AppState>, body: Bytes) -> Response 
     entry.finalized = true;
     entry.size = request.size_bytes;
     let id = entry.id;
+    if inner.lose_finalized_remaining > 0 {
+        inner.lose_finalized_remaining -= 1;
+        inner.entries.remove(position);
+    }
     Json(json!({ "ok": true, "entry_id": id.to_string() })).into_response()
 }
 
@@ -584,6 +593,11 @@ async fn test_stale_lookups_after(
         .into_response()
 }
 
+async fn test_lose_finalized(State(state): State<AppState>, Path(count): Path<u64>) -> Response {
+    state.inner.lock().unwrap().lose_finalized_remaining = count;
+    Json(json!({ "lose_finalized_remaining": count })).into_response()
+}
+
 async fn test_dead_sigs(State(state): State<AppState>, Path(sigs): Path<u64>) -> Response {
     state.inner.lock().unwrap().dead_sigs_remaining = sigs;
     Json(json!({ "dead_sigs_remaining": sigs })).into_response()
@@ -628,6 +642,7 @@ impl FakeGha {
             stale_lookups_remaining: 0,
             stale_lookups_after: 0,
             dead_sigs_remaining: 0,
+            lose_finalized_remaining: 0,
         }));
         let state = AppState {
             inner: Arc::clone(&inner),
@@ -662,6 +677,7 @@ impl FakeGha {
                 post(test_stale_lookups_after),
             )
             .route("/test/dead-sigs/{sigs}", post(test_dead_sigs))
+            .route("/test/lose-finalized/{count}", post(test_lose_finalized))
             .with_state(state);
 
         let task = tokio::spawn(async move {
@@ -796,6 +812,17 @@ impl FakeGha {
             self.base_url
         );
         let response = http.post(&url).send().await.expect("stale-lookups request");
+        assert!(response.status().is_success());
+    }
+
+    /// Acknowledge the next `count` finalized entries, then never serve them.
+    pub async fn lose_finalized(&self, http: &reqwest::Client, count: u64) {
+        let url = format!("{}/test/lose-finalized/{count}", self.base_url);
+        let response = http
+            .post(&url)
+            .send()
+            .await
+            .expect("lose-finalized request");
         assert!(response.status().is_success());
     }
 
