@@ -608,6 +608,8 @@ pub fn apply(
         manifest.paths.remove(path);
     }
 
+    manifest.expire_tombstones(plan.now, crate::manifest::TOMBSTONE_TTL);
+
     // Mark phase: record reachability clocks in the committed manifest.
     manifest.mark_reachable(plan.now);
 
@@ -2320,6 +2322,29 @@ mod tests {
         // Chunk 1 still got relocated to the repack output.
         assert_ne!(committed.chunks[&chunk_hash(1)].pack, pack_hash(1));
         assert!(broken_paths(&committed).is_empty());
+    }
+
+    #[test]
+    fn apply_prunes_expired_tombstones_and_keeps_recent_ones() {
+        let mut manifest = ManifestBuilder::new()
+            .pack(1, TIER_VOLATILE, NOW)
+            .chunk(1, 1, 200, 0)
+            .path(1, &[1], &[], NOW, NOW)
+            .root("main", &[1], NOW)
+            .build();
+        let expired = pack_hash(8);
+        let recent = pack_hash(9);
+        manifest
+            .gone_packs
+            .insert(expired, NOW - crate::manifest::TOMBSTONE_TTL - 1);
+        manifest.gone_packs.insert(recent, NOW - SECS_PER_DAY);
+
+        let gc_plan = plan_unprotected(&manifest, &observe_all(&manifest, NOW));
+        let (committed, _) = apply(manifest, &gc_plan, &RepackOutput::default());
+
+        assert!(!committed.gone_packs.contains_key(&expired));
+        assert!(committed.gone_packs.contains_key(&recent));
+        assert!(gc_plan.retired_packs.contains(&expired));
     }
 
     #[test]

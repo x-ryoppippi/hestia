@@ -26,7 +26,7 @@ use crate::gha::Error as GhaError;
 use crate::gha::blob;
 use crate::gha::savemutable::SaveMutable;
 use crate::gha::twirp::{DownloadUrl, Reservation, TwirpClient};
-use crate::manifest::{Manifest, PackHash, PackInfo, PathEntry, PathHash, Root};
+use crate::manifest::{Manifest, PackHash, PackInfo, PathEntry, PathHash, Root, TOMBSTONE_TTL};
 use crate::pathinfo::{Error as PathInfoError, Lookup, PathInfo, StoreDatabase};
 use crate::protocol::DrainStats;
 use crate::refnorm::RefTable;
@@ -772,6 +772,8 @@ impl PipelineContext {
                 // unservable, and never healed because later drains see the
                 // path as already stored).
                 let mut merged = base.merge(current.clone()).merge(delta.clone());
+                // Writers prune too: on a cache gc cannot list, nothing else would.
+                merged.expire_tombstones(now, TOMBSTONE_TTL);
                 // The tombstones took the dead locations; paths left without
                 // one are unservable and would only be skipped as cached.
                 for path in merged.unservable_paths() {

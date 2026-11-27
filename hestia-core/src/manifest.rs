@@ -15,6 +15,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub use harmonia_file_core::{Directory, FileSystemObject, FileTree, Regular, Symlink};
 pub use harmonia_store_path::{StorePath, StorePathHash};
 
+/// How long a dropped pack's tombstone is kept: far beyond the lifetime of
+/// any job, whose daemon is the only place an older manifest view lives.
+pub const TOMBSTONE_TTL: u64 = 7 * 24 * 60 * 60;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("failed to encode manifest: {0}")]
@@ -508,6 +512,15 @@ impl Manifest {
         self.packs.retain(|pack, _| !gone.contains_key(pack));
         self.chunks
             .retain(|_, location| !gone.contains_key(&location.pack));
+    }
+
+    /// Forget tombstones older than `ttl` seconds. Only a writer whose view
+    /// predates a tombstone can still list its pack, and a daemon's view is
+    /// never older than its job, so a TTL far beyond any job's lifetime
+    /// cannot let a stale writer restore the pack.
+    pub fn expire_tombstones(&mut self, now: u64, ttl: u64) {
+        self.gone_packs
+            .retain(|_, dropped| now.saturating_sub(*dropped) <= ttl);
     }
 
     /// Paths with a chunk that has no location in a known pack: listed, but
@@ -1550,6 +1563,21 @@ mod tests {
         let merged = stale.merge(fresh);
         assert_eq!(merged.chunks[&chunk].pack, kept_pack);
         assert!(merged.unservable_paths().is_empty());
+    }
+
+    #[test]
+    fn tombstones_expire_after_the_ttl() {
+        let old_pack = PackHash::digest(b"old");
+        let new_pack = PackHash::digest(b"new");
+        let mut manifest = Manifest {
+            gone_packs: BTreeMap::from([(old_pack, 100), (new_pack, 100 + TOMBSTONE_TTL)]),
+            ..Manifest::new()
+        };
+        manifest.expire_tombstones(101 + TOMBSTONE_TTL, TOMBSTONE_TTL);
+        assert_eq!(
+            manifest.gone_packs.keys().collect::<Vec<_>>(),
+            vec![&new_pack]
+        );
     }
 
     #[test]
