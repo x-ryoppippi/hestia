@@ -223,7 +223,25 @@ pub async fn upload_pack(
         // Lookups lag behind a finalize, so a fresh upload gets a few
         // tries; an existing key is judged by one lookup.
         let lookups = if uploaded { FRESH_PACK_LOOKUPS } else { 1 };
-        if let Some(url) = readable_url(twirp, &key, lookups).await? {
+        let readable = readable_url(twirp, &key, lookups).await?;
+        if debug_enabled() {
+            eprintln!(
+                "hestia upload: {key} ({} bytes, {} chunks) {}, {}",
+                pack.data.len(),
+                pack.chunks.len(),
+                if uploaded {
+                    "uploaded"
+                } else {
+                    "already existed"
+                },
+                if readable.is_some() {
+                    "readable"
+                } else {
+                    "not readable"
+                }
+            );
+        }
+        if let Some(url) = readable {
             if !uploaded {
                 blob::get(http, &url, Some(0..1)).await?;
             }
@@ -278,6 +296,43 @@ async fn readable_url(
         }
     }
     Ok(None)
+}
+
+/// Whether `HESTIA_DEBUG` asks for cache diagnostics in the daemon log.
+fn debug_enabled() -> bool {
+    std::env::var_os("HESTIA_DEBUG").is_some()
+}
+
+/// `HESTIA_DEBUG`: for every pack one merge source tombstones, log
+/// each other source that still locates chunks in it. A merge must drop
+/// those locations; this shows where a reinstated one would come from.
+fn log_merge_sources(sources: &[(&str, &Manifest)]) {
+    let gone: BTreeSet<PackHash> = sources
+        .iter()
+        .flat_map(|(_, manifest)| manifest.gone_packs.keys().copied())
+        .collect();
+    for (name, manifest) in sources {
+        let mut stale: BTreeMap<PackHash, usize> = BTreeMap::new();
+        for location in manifest.chunks.values() {
+            if gone.contains(&location.pack) {
+                *stale.entry(location.pack).or_default() += 1;
+            }
+        }
+        eprintln!(
+            "hestia merge: {name}: {} paths, {} packs, {} tombstones, {} locations in packs \
+             another source tombstoned",
+            manifest.paths.len(),
+            manifest.packs.len(),
+            manifest.gone_packs.len(),
+            stale.values().sum::<usize>()
+        );
+        for (pack, count) in stale {
+            eprintln!(
+                "hestia merge: {name} still locates {count} chunks in tombstoned {}",
+                chunker::pack_cache_key(&pack)
+            );
+        }
+    }
 }
 
 /// Everything the pipeline needs to talk to the world.
@@ -409,6 +464,17 @@ impl PipelineContext {
             },
             ..Manifest::new()
         };
+        if debug_enabled() {
+            eprintln!(
+                "hestia drain: loaded m3#{loaded_version}, serving m3#{known_version}, \
+                 tombstoning {} unreadable packs",
+                tombstones.gone_packs.len()
+            );
+            for pack in tombstones.gone_packs.keys() {
+                eprintln!("hestia drain: tombstone {}", chunker::pack_cache_key(pack));
+            }
+            log_merge_sources(&[("loaded", &loaded), ("serving", &known)]);
+        }
         // `current` is the basis for every dedup decision below; the commit
         // at the end must include all of it (see the merge closure).
         let mut current = loaded.merge(known).merge(tombstones.clone());
@@ -800,6 +866,7 @@ impl PipelineContext {
         // version can be published without re-loading it from the cache.
         let commit_started = std::time::Instant::now();
         let mut committed: Option<Manifest> = None;
+        let debug_merge = debug_enabled();
         let version = self
             .save_mutable()
             .save_with_floor(floor, |existing| {
@@ -816,6 +883,9 @@ impl PipelineContext {
                 // referencing chunks whose locations are missing (dangling,
                 // unservable, and never healed because later drains see the
                 // path as already stored).
+                if debug_merge {
+                    log_merge_sources(&[("base", &base), ("current", &current), ("delta", &delta)]);
+                }
                 let mut merged = base.merge(current.clone()).merge(delta.clone());
                 // Writers prune too: on a cache gc cannot list, nothing else would.
                 merged.expire_tombstones(now, TOMBSTONE_TTL);

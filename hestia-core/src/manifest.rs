@@ -918,13 +918,17 @@ impl Manifest {
             .zip(wire.gone_pack_times)
             .collect();
 
-        Ok(Manifest {
+        let mut manifest = Manifest {
             paths,
             chunks,
             packs,
             roots: wire.roots,
             gone_packs,
-        })
+        };
+        // A writer that predates tombstones can store a tombstoned pack's
+        // locations next to the tombstone; never serve those.
+        manifest.forget_gone_packs();
+        Ok(manifest)
     }
 }
 
@@ -1563,6 +1567,20 @@ mod tests {
         let merged = stale.merge(fresh);
         assert_eq!(merged.chunks[&chunk].pack, kept_pack);
         assert!(merged.unservable_paths().is_empty());
+    }
+
+    #[test]
+    fn decoding_applies_tombstones() {
+        let (mut manifest, gone_pack, kept_pack) = tombstone_fixture();
+        manifest.gone_packs.insert(gone_pack, 42);
+        let decoded = Manifest::decode(&manifest.encode().unwrap()).unwrap();
+        assert_eq!(decoded.packs.keys().collect::<Vec<_>>(), vec![&kept_pack]);
+        assert!(
+            decoded
+                .chunks
+                .values()
+                .all(|location| location.pack == kept_pack)
+        );
     }
 
     #[test]
