@@ -167,7 +167,9 @@ function captureTokens() {
 }
 
 /**
- * Verify a downloaded release binary against GitHub's attestation API.
+ * Look up a release binary's build attestation in GitHub's attestation API.
+ * Returns a log line describing it, or null when `repo` attests no binary
+ * with this digest.
  *
  * The lookup is scoped to `repo` and keyed by content digest, so a match
  * proves the binary was built by that repository's release workflow. The
@@ -175,7 +177,7 @@ function captureTokens() {
  * the trust anchor is the GitHub API over TLS, the same anchor the release
  * download relies on.
  */
-async function verifyAttestation(repo, assetName, digest, token) {
+async function findAttestation(repo, assetName, digest, token) {
   const url = `${apiBase}/repos/${repo}/attestations/sha256:${digest}`;
   const headers = {
     Accept: 'application/vnd.github+json',
@@ -185,15 +187,16 @@ async function verifyAttestation(repo, assetName, digest, token) {
     headers.Authorization = `Bearer ${token}`;
   }
   const { response, body } = await fetchRetrying(url, { headers }, (r) => r.json());
+  // The API answers 404 for a digest it has never attested.
+  if (response.status === 404) {
+    return null;
+  }
   if (!response.ok) {
     fail(`attestation lookup failed: HTTP ${response.status} for ${url}`);
   }
   const attestations = body.attestations || [];
   if (attestations.length === 0) {
-    fail(
-      `no build attestation found for ${assetName} (sha256:${digest}) in ${repo}; ` +
-        'refusing to run an unverified binary'
-    );
+    return null;
   }
 
   // The API does not always inline the bundle (sometimes there is only a
@@ -211,7 +214,7 @@ async function verifyAttestation(repo, assetName, digest, token) {
       // No inline bundle; the digest lookup above already verified.
     }
   }
-  console.log(`hestia-cache: attestation verified for ${assetName} (sha256:${digest})${builtBy}`);
+  return `attestation verified for ${assetName} (sha256:${digest})${builtBy}`;
 }
 
 /**
@@ -271,6 +274,23 @@ async function installBinary(installDir) {
     const repo = process.env.GITHUB_ACTION_REPOSITORY || 'Mic92/hestia';
     const assetName = `hestia-${arch}-${process.platform}`;
     const url = `${serverBase}/${repo}/releases/download/${version}/${assetName}`;
+    const token = getInput('github-token');
+    const digestOf = (data) => crypto.createHash('sha256').update(data).digest('hex');
+    // A cached copy passes the same attestation check as a download, so
+    // the cache saves the transfer but never the verification.
+    const cacheDir = getInput('binary-cache-dir');
+    const cached = cacheDir ? path.join(cacheDir, assetName) : '';
+    if (cached && fs.existsSync(cached)) {
+      const data = fs.readFileSync(cached);
+      const verified = await findAttestation(repo, assetName, digestOf(data), token);
+      if (verified) {
+        console.log(`hestia-cache: using ${cached}; ${verified}`);
+        fs.writeFileSync(target, data);
+        fs.chmodSync(target, 0o755);
+        return target;
+      }
+      console.log(`hestia-cache: ${cached} has no build attestation in ${repo}; downloading`);
+    }
     console.log(`hestia-cache: downloading ${url}`);
     const { response, body } = await fetchRetrying(url, { redirect: 'follow' }, (r) =>
       r.arrayBuffer()
@@ -279,9 +299,20 @@ async function installBinary(installDir) {
       fail(`download failed: HTTP ${response.status} for ${url}`);
     }
     const data = Buffer.from(body);
-    const digest = crypto.createHash('sha256').update(data).digest('hex');
-    await verifyAttestation(repo, assetName, digest, getInput('github-token'));
+    const digest = digestOf(data);
+    const verified = await findAttestation(repo, assetName, digest, token);
+    if (!verified) {
+      fail(
+        `no build attestation found for ${assetName} (sha256:${digest}) in ${repo}; ` +
+          'refusing to run an unverified binary'
+      );
+    }
+    console.log(`hestia-cache: ${verified}`);
     fs.writeFileSync(target, data);
+    if (cached) {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      fs.writeFileSync(cached, data);
+    }
   }
   fs.chmodSync(target, 0o755);
   return target;

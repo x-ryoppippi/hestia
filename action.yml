@@ -16,6 +16,14 @@ inputs:
       Takes precedence over `version`.
     required: false
     default: ""
+  binary-cache-dir:
+    description: >
+      Directory holding a previously downloaded release binary, for example
+      one restored by actions/cache. A copy there is used only if it passes
+      the same attestation check as a download; otherwise the binary is
+      downloaded, verified and written there.
+    required: false
+    default: ""
   version:
     description: >
       Hestia release tag to download from GitHub releases
