@@ -405,6 +405,57 @@ async fn acknowledged_but_lost_upload_is_uploaded_again() {
 }
 
 #[tokio::test]
+async fn a_pushed_path_never_dedups_against_an_unreadable_pack() {
+    // The substituter only finds the first dead pack a path needs; a path
+    // pushed later must not lean on any other dead pack either.
+    let Some(store) = ScratchStore::create() else {
+        return;
+    };
+    let path_a = store.add_fixture("dead-twin-a", 41);
+    let path_b = store.add_fixture("dead-twin-b", 41);
+
+    let fake = FakeGha::start().await;
+    let http = reqwest::Client::new();
+    let mut ctx = context(&fake, &http, store.database());
+    let first_now = now_unix() - 3600;
+    ctx.run(to_path_set(&[&path_a]), BTreeSet::new(), first_now)
+        .await
+        .unwrap();
+    let (_, first) = committed_manifest(&fake, &http).await.unwrap();
+    let dead = *first.packs.keys().next().expect("one pack uploaded");
+    fake.evict(&http, &pack_cache_key(&dead)).await;
+
+    ctx.run_id = Some("later-run".to_string());
+    let second = ctx
+        .run(to_path_set(&[&path_b]), BTreeSet::new(), now_unix())
+        .await
+        .unwrap();
+    assert_eq!(second.pushed, 1);
+    assert!(
+        second.packs_uploaded >= 1,
+        "B's chunks must be stored again"
+    );
+
+    let (_, manifest) = committed_manifest(&fake, &http).await.unwrap();
+    assert!(
+        manifest.gone_packs.contains_key(&dead),
+        "an old unreadable pack is tombstoned"
+    );
+    assert!(manifest.paths.contains_key(&path_hash_of(&path_b)));
+    assert!(
+        !manifest.paths.contains_key(&path_hash_of(&path_a)),
+        "A depended on the dead pack and leaves the manifest"
+    );
+    assert!(manifest.unservable_paths().is_empty());
+    assert!(
+        manifest
+            .chunks
+            .values()
+            .all(|location| location.pack != dead)
+    );
+}
+
+#[tokio::test]
 async fn upstream_signed_path_is_skipped() {
     // Hermetic upstream-filter test: a path signed with a key named like
     // cache.nixos.org's must be skipped; an unsigned path pushed alongside

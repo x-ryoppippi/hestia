@@ -276,6 +276,9 @@ pub async fn upload_pack(
     }
 }
 
+/// A pack younger than this that a lookup misses may only be lagging.
+const YOUNG_PACK_SECS: u64 = 10 * 60;
+
 /// Lookups a just-finalized pack gets before it is judged lost, one
 /// [`FRESH_PACK_LOOKUP_DELAY`] apart.
 const FRESH_PACK_LOOKUPS: u32 = 5;
@@ -453,7 +456,7 @@ impl PipelineContext {
         };
         // Packs this daemon could not read become tombstones in the commit,
         // so no writer's merge restores them.
-        let tombstones = Manifest {
+        let mut tombstones = Manifest {
             gone_packs: match &self.publish {
                 Some(store) => store
                     .missing_packs()
@@ -589,6 +592,11 @@ impl PipelineContext {
             let mut failed_verification = 0usize;
             // Chunks already emitted for this batch (cross-path dedup).
             let mut batch_chunks: BTreeSet<crate::manifest::ChunkHash> = BTreeSet::new();
+            // Packs a pushed path would dedup against, looked up once each.
+            // The substituter stops at the first dead pack of a path, so a
+            // path pushed again can still lean on other dead packs that
+            // nobody tried to read.
+            let mut pack_readable: BTreeMap<PackHash, bool> = BTreeMap::new();
 
             // Per-path work is single-threaded, so running several at once
             // is what fills the cores. Chunking or verification failures are
@@ -674,11 +682,27 @@ impl PipelineContext {
                 } = *ready;
                 chunk_time += elapsed;
 
+                let relied: BTreeSet<PackHash> = chunked
+                    .chunks
+                    .iter()
+                    .filter_map(|chunk| current.chunks.get(&chunk.hash).map(|l| l.pack))
+                    .collect();
+                for pack in relied {
+                    if !pack_readable.contains_key(&pack) {
+                        let key = chunker::pack_cache_key(&pack);
+                        let readable = readable_url(&self.twirp, &key, 1).await?.is_some();
+                        pack_readable.insert(pack, readable);
+                    }
+                }
                 let new_chunks: Vec<chunker::Chunk> = chunked
                     .chunks
                     .into_iter()
                     .filter(|chunk| {
-                        !current.chunks.contains_key(&chunk.hash) && batch_chunks.insert(chunk.hash)
+                        let stored = current
+                            .chunks
+                            .get(&chunk.hash)
+                            .is_some_and(|location| pack_readable[&location.pack]);
+                        !stored && batch_chunks.insert(chunk.hash)
                     })
                     .collect();
 
@@ -708,7 +732,18 @@ impl PipelineContext {
                 }
             }
             drop(chunks_tx);
-            Ok::<_, Error>((prepared, chunk_time, failed_chunking, failed_verification))
+            let unreadable: Vec<PackHash> = pack_readable
+                .into_iter()
+                .filter(|(_, readable)| !readable)
+                .map(|(pack, _)| pack)
+                .collect();
+            Ok::<_, Error>((
+                prepared,
+                chunk_time,
+                failed_chunking,
+                failed_verification,
+                unreadable,
+            ))
         };
 
         let pack = async {
@@ -774,8 +809,33 @@ impl PipelineContext {
                 .await
         };
 
-        let ((prepared, chunk_time, failed_chunking, failed_verification), pack_time, uploads) =
-            tokio::try_join!(prepare, pack, consumer)?;
+        let (
+            (prepared, chunk_time, failed_chunking, failed_verification, unreadable),
+            pack_time,
+            uploads,
+        ) = tokio::try_join!(prepare, pack, consumer)?;
+        // A miss on a young pack can be lookup lag: its chunks were packed
+        // again above, but only an older pack is judged gone.
+        for pack in unreadable {
+            let young = current
+                .packs
+                .get(&pack)
+                .is_some_and(|info| now.saturating_sub(info.created) < YOUNG_PACK_SECS);
+            if debug_enabled() {
+                eprintln!(
+                    "hestia drain: {} is not readable{}",
+                    chunker::pack_cache_key(&pack),
+                    if young {
+                        " (young, not tombstoned)"
+                    } else {
+                        "; tombstoning it"
+                    }
+                );
+            }
+            if !young {
+                tombstones.gone_packs.insert(pack, now);
+            }
+        }
         stats.failed_chunking += failed_chunking;
         stats.failed_verification += failed_verification;
         stats.chunk_ms = chunk_time.as_millis() as u64;
