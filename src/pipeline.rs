@@ -688,10 +688,11 @@ impl PipelineContext {
                     .filter_map(|chunk| current.chunks.get(&chunk.hash).map(|l| l.pack))
                     .collect();
                 for pack in relied {
-                    if !pack_readable.contains_key(&pack) {
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        pack_readable.entry(pack)
+                    {
                         let key = chunker::pack_cache_key(&pack);
-                        let readable = readable_url(&self.twirp, &key, 1).await?.is_some();
-                        pack_readable.insert(pack, readable);
+                        slot.insert(readable_url(&self.twirp, &key, 1).await?.is_some());
                     }
                 }
                 let new_chunks: Vec<chunker::Chunk> = chunked
