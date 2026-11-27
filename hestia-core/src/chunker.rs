@@ -354,6 +354,12 @@ pub fn coalesce_adjacent<T>(
     runs
 }
 
+/// First magic number of zstd's skippable frame range.
+const SKIPPABLE_FRAME_MAGIC: u32 = 0x184D_2A50;
+
+/// Skippable frame header (magic + length) plus its `u64` salt payload.
+const SALT_FRAME_LEN: usize = 2 * size_of::<u32>() + size_of::<u64>();
+
 /// GHA cache key for a pack blob (`pack-<blake3 hex>`).
 pub fn pack_cache_key(hash: &PackHash) -> String {
     format!("pack-{}", hash.to_hex())
@@ -363,6 +369,35 @@ impl Pack {
     /// Cache key for this pack.
     pub fn cache_key(&self) -> String {
         pack_cache_key(&self.hash)
+    }
+
+    /// The same chunks under a different content address: a zstd skippable
+    /// frame carrying `salt` is prepended and every chunk offset shifts past
+    /// it. Readers fetch chunks by offset, so the frame is never decoded.
+    pub fn salted(&self, salt: u64) -> Pack {
+        let mut buffer = Vec::with_capacity(SALT_FRAME_LEN + self.data.len());
+        buffer.extend_from_slice(&SKIPPABLE_FRAME_MAGIC.to_le_bytes());
+        buffer.extend_from_slice(&(size_of::<u64>() as u32).to_le_bytes());
+        buffer.extend_from_slice(&salt.to_le_bytes());
+        buffer.extend_from_slice(&self.data);
+        let chunks = self
+            .chunks
+            .iter()
+            .map(|(hash, packed)| {
+                (
+                    *hash,
+                    PackedChunk {
+                        offset: packed.offset + SALT_FRAME_LEN as u64,
+                        ..*packed
+                    },
+                )
+            })
+            .collect();
+        Pack {
+            hash: PackHash::digest(&buffer),
+            data: Bytes::from(buffer),
+            chunks,
+        }
     }
 
     /// Manifest chunk locations pointing into this pack.
@@ -1033,6 +1068,32 @@ mod tests {
         assert_eq!(copy.data, original.data);
         assert_eq!(copy.hash, original.hash);
         assert_eq!(copy.chunks, original.chunks);
+    }
+
+    #[test]
+    fn salted_pack_changes_the_key_and_keeps_chunks_extractable() {
+        let chunks: Vec<Chunk> = chunk_data(&test_data(200_000, 3));
+        let mut builder = PackBuilder::new();
+        for chunk in &chunks {
+            builder.add(chunk).unwrap();
+        }
+        let pack = builder.finish();
+        let salted = pack.salted(1);
+
+        assert_ne!(salted.hash, pack.hash);
+        assert_ne!(salted.hash, pack.salted(2).hash);
+        assert_eq!(salted.hash, PackHash::digest(&salted.data));
+        // The whole blob still decodes: the salt is a skippable frame.
+        let mut decoded = Vec::new();
+        zstd::stream::copy_decode(salted.data.as_ref(), &mut decoded).unwrap();
+        let expected: Vec<u8> = chunks.iter().flat_map(|c| c.data.to_vec()).collect();
+        assert_eq!(decoded, expected);
+        for (hash, location) in salted.locations() {
+            let start = location.offset as usize;
+            let end = start + location.compressed_size as usize;
+            extract_chunk(&salted.data[start..end], &hash).unwrap();
+            assert_eq!(location.pack, salted.hash);
+        }
     }
 
     #[test]

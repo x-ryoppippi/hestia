@@ -482,6 +482,53 @@ impl Manifest {
         visited
     }
 
+    /// Forget packs the cache cannot serve: the packs, every chunk location
+    /// inside them, and every path that needs one of those chunks. Returns
+    /// the dropped paths.
+    ///
+    /// Merging cannot express this: a merge keeps the union, so a writer
+    /// that knows a pack is gone must remove it from the base it commits on.
+    pub fn drop_packs(&mut self, gone: &BTreeSet<PackHash>) -> BTreeSet<PathHash> {
+        if gone.is_empty() {
+            return BTreeSet::new();
+        }
+        for pack in gone {
+            self.packs.remove(pack);
+        }
+        let mut lost: BTreeSet<ChunkHash> = BTreeSet::new();
+        self.chunks.retain(|hash, location| {
+            let keep = !gone.contains(&location.pack);
+            if !keep {
+                lost.insert(*hash);
+            }
+            keep
+        });
+        if lost.is_empty() {
+            return BTreeSet::new();
+        }
+        let dropped: BTreeSet<PathHash> = self
+            .paths
+            .iter()
+            .filter(|(_, entry)| {
+                crate::chunker::flatten_tree(&entry.tree)
+                    .iter()
+                    .any(|(_, node)| match node {
+                        FileSystemObject::Regular(regular) => regular
+                            .contents
+                            .chunks
+                            .iter()
+                            .any(|chunk| lost.contains(chunk)),
+                        _ => false,
+                    })
+            })
+            .map(|(hash, _)| *hash)
+            .collect();
+        for path in &dropped {
+            self.paths.remove(path);
+        }
+        dropped
+    }
+
     /// GC mark phase: bump `last_reachable` of every reachable path to `now`.
     pub fn mark_reachable(&mut self, now: u64) {
         for path in self.reachable() {
@@ -1393,6 +1440,54 @@ mod tests {
             "upstream refs (99) and dangling root members (98) are skipped, \
              unreachable paths (4) are not included"
         );
+    }
+
+    #[test]
+    fn drop_packs_forgets_their_chunks_and_dependent_paths() {
+        let gone_pack = PackHash::digest(b"gone");
+        let kept_pack = PackHash::digest(b"kept");
+        let location = |pack| ChunkLocation {
+            pack,
+            offset: 0,
+            compressed_size: 1,
+            uncompressed_size: 1,
+            repacks_survived: 0,
+        };
+        let info = PackInfo {
+            size: 1,
+            created: 0,
+            tier: 0,
+        };
+        let mut manifest = Manifest::new();
+        manifest.packs.insert(gone_pack, info.clone());
+        manifest.packs.insert(kept_pack, info);
+        // Path 1 has one chunk in each pack; path 2 lives in the kept pack.
+        manifest.paths.insert(path_hash(1), sample_path_entry(1));
+        manifest.paths.insert(path_hash(2), sample_path_entry(2));
+        manifest
+            .chunks
+            .insert(ChunkHash::digest([1, 1]), location(kept_pack));
+        manifest
+            .chunks
+            .insert(ChunkHash::digest([1, 2]), location(gone_pack));
+        manifest
+            .chunks
+            .insert(ChunkHash::digest([2, 1]), location(kept_pack));
+        manifest
+            .chunks
+            .insert(ChunkHash::digest([2, 2]), location(kept_pack));
+
+        let dropped = manifest.drop_packs(&BTreeSet::from([gone_pack]));
+
+        assert_eq!(dropped, BTreeSet::from([path_hash(1)]));
+        assert_eq!(manifest.packs.keys().collect::<Vec<_>>(), vec![&kept_pack]);
+        assert!(!manifest.chunks.contains_key(&ChunkHash::digest([1, 2])));
+        assert!(
+            manifest.chunks.contains_key(&ChunkHash::digest([1, 1])),
+            "chunks in surviving packs keep their location for dedup"
+        );
+        assert!(manifest.paths.contains_key(&path_hash(2)));
+        assert!(!manifest.paths.contains_key(&path_hash(1)));
     }
 
     #[test]

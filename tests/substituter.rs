@@ -721,6 +721,102 @@ async fn evicted_pack_negative_caches_narinfo() {
 }
 
 #[tokio::test]
+async fn drain_pushes_paths_whose_pack_the_substituter_found_missing() {
+    timed(async {
+        let Some(store) = ScratchStore::create() else {
+            return;
+        };
+        let fixture = store.add_fixture("heal", 91);
+
+        let fake = FakeGha::start().await;
+        let http = reqwest::Client::new();
+        let manifest = push_paths(&fake, &http, &store, &[&fixture]).await;
+        let substituter = RunningSubstituter::start(&fake, &http, &store).await;
+
+        let pack_hash = *manifest.packs.keys().next().expect("one pack uploaded");
+        fake.evict(&http, &pack_cache_key(&pack_hash)).await;
+
+        let response = substituter.narinfo(&http, &fixture).await;
+        let narinfo = parse_narinfo(&response.text().await.unwrap());
+        let response = substituter.get(&http, &narinfo["URL"]).await;
+        assert_eq!(response.status(), 404);
+
+        // Nix rebuilt the path; the drain must not trust the manifest entry.
+        let mut ctx = pipeline_context(&fake, &http, store.database());
+        ctx.publish = Some(substituter.manifest.clone());
+        let stats = ctx
+            .run(to_path_set(&[&fixture]), BTreeSet::new(), now_unix())
+            .await
+            .expect("drain failed");
+        assert_eq!(stats.skipped_existing, 0, "{stats:?}");
+        assert_eq!(stats.pushed, 1, "{stats:?}");
+
+        let committed = ctx.load_manifest().await.unwrap();
+        assert!(committed.paths.contains_key(&path_hash_of(&fixture)));
+        for location in committed.chunks.values() {
+            assert!(committed.packs.contains_key(&location.pack));
+        }
+
+        // A fresh daemon serves the path from the re-uploaded pack.
+        let fresh = RunningSubstituter::start(&fake, &http, &store).await;
+        let response = fresh.narinfo(&http, &fixture).await;
+        assert_eq!(response.status(), 200);
+        let narinfo = parse_narinfo(&response.text().await.unwrap());
+        let response = fresh.get(&http, &narinfo["URL"]).await;
+        assert_eq!(response.status(), 200);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drain_drops_missing_packs_it_cannot_push_again() {
+    timed(async {
+        let Some(store) = ScratchStore::create() else {
+            return;
+        };
+        let lost = store.add_fixture("lost", 93);
+        let kept = store.add_fixture("kept", 95);
+
+        let fake = FakeGha::start().await;
+        let http = reqwest::Client::new();
+        let lost_manifest = push_paths(&fake, &http, &store, &[&lost]).await;
+        let lost_pack = *lost_manifest
+            .packs
+            .keys()
+            .next()
+            .expect("one pack uploaded");
+        push_paths(&fake, &http, &store, &[&kept]).await;
+        let substituter = RunningSubstituter::start(&fake, &http, &store).await;
+
+        fake.evict(&http, &pack_cache_key(&lost_pack)).await;
+        let response = substituter.narinfo(&http, &lost).await;
+        let narinfo = parse_narinfo(&response.text().await.unwrap());
+        assert_eq!(substituter.get(&http, &narinfo["URL"]).await.status(), 404);
+        assert_eq!(substituter.narinfo(&http, &kept).await.status(), 200);
+
+        // Nothing of the lost path is available locally to push again.
+        let mut ctx = pipeline_context(&fake, &http, store.database());
+        ctx.publish = Some(substituter.manifest.clone());
+        ctx.run(
+            BTreeSet::new(),
+            substituter.access_log.snapshot(),
+            now_unix(),
+        )
+        .await
+        .expect("drain failed");
+
+        let committed = ctx.load_manifest().await.unwrap();
+        assert!(!committed.packs.contains_key(&lost_pack));
+        assert!(
+            !committed.paths.contains_key(&path_hash_of(&lost)),
+            "the manifest must stop claiming a path it cannot serve"
+        );
+        assert!(committed.paths.contains_key(&path_hash_of(&kept)));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn eager_pack_verification_marks_evicted_packs_upfront() {
     timed(async {
         let Some(store) = ScratchStore::create() else {

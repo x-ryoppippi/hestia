@@ -11,6 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use hestia::chunker::pack_cache_key;
+use hestia::gha::twirp::{DownloadUrl, Reservation};
 use hestia::manifest::PathHash;
 use hestia::pathinfo::StoreDatabase;
 use hestia::pipeline::{AccessLog, PipelineContext, now_unix};
@@ -313,6 +315,59 @@ async fn second_run_dedups_and_uploads_nothing() {
     assert_eq!(manifest.paths.len(), 1);
     assert_eq!(manifest.paths[&hash].last_pushed, second_now);
     assert!(manifest.roots[TEST_ROOT_KEY].paths.contains(&hash));
+}
+
+#[tokio::test]
+async fn unreadable_pack_key_is_uploaded_again_under_a_salted_key() {
+    let Some(store) = ScratchStore::create() else {
+        return;
+    };
+    let fixture = store.add_fixture("unreadable", 13);
+    let http = reqwest::Client::new();
+
+    // Packs are deterministic: learn the key this drain will produce.
+    let probe = FakeGha::start().await;
+    context(&probe, &http, store.database())
+        .run(to_path_set(&[&fixture]), BTreeSet::new(), now_unix())
+        .await
+        .expect("probe run failed");
+    let (_, probed) = committed_manifest(&probe, &http).await.unwrap();
+    let blocked = *probed.packs.keys().next().expect("one pack uploaded");
+
+    // The key exists but this ref cannot read it (another scope's entry,
+    // or a reservation that was never finalized).
+    let fake = FakeGha::start().await;
+    let twirp = fake.twirp(&http);
+    assert!(matches!(
+        twirp
+            .create_cache_entry(&pack_cache_key(&blocked))
+            .await
+            .unwrap(),
+        Reservation::Created { .. }
+    ));
+
+    let stats = context(&fake, &http, store.database())
+        .run(to_path_set(&[&fixture]), BTreeSet::new(), now_unix())
+        .await
+        .expect("pipeline run failed");
+    assert_eq!(stats.pushed, 1);
+    assert_eq!(stats.packs_uploaded, 1);
+
+    let (_, manifest) = committed_manifest(&fake, &http).await.unwrap();
+    assert!(!manifest.packs.contains_key(&blocked));
+    assert_all_chunks_locatable(&manifest);
+    for pack in manifest.packs.keys() {
+        assert!(
+            matches!(
+                twirp
+                    .get_download_url(&pack_cache_key(pack), &[])
+                    .await
+                    .unwrap(),
+                DownloadUrl::Hit { .. }
+            ),
+            "every committed pack must be readable from this ref"
+        );
+    }
 }
 
 #[tokio::test]

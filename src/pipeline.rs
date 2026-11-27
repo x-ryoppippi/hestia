@@ -169,38 +169,61 @@ pub fn decode_manifest_or_empty(data: &[u8]) -> Manifest {
     }
 }
 
+/// Salted re-uploads tried after a pack key turns out to be unreadable.
+const UNREADABLE_PACK_RETRIES: u64 = 3;
+
 /// Upload one pack blob (Twirp reserve → Azure PUT → finalize); shared by
-/// the write pipeline and GC repack. Returns
-/// `false` when the cache already has it: pack keys are content-addressed,
-/// so an existing entry is guaranteed to hold identical content.
+/// the write pipeline and GC repack. Returns the pack as stored and whether
+/// it was transferred: `false` when the cache already has it, because pack
+/// keys are content-addressed and an existing entry holds identical content.
 ///
 /// The no-op case touches the existing pack (1-byte Range read): the
 /// caller now depends on an entry it never transferred, and the touch
 /// resets the LRU clock and makes the dependency visible to GC's recency
 /// guard — without it, a concurrent GC could delete the pack before this
 /// writer commits the manifest referencing it (see docs/gc.als).
+///
+/// A key can exist without being readable from this ref: the cache service
+/// may refuse the reservation for an entry written from another scope (or
+/// one that is reserved but was never finalized) while lookups from here
+/// miss it. Committing such a key would make the manifest claim data its
+/// readers cannot fetch, so the same chunks are re-uploaded under a salted
+/// key this ref can read instead.
 pub async fn upload_pack(
     twirp: &TwirpClient,
     http: &reqwest::Client,
-    pack: &chunker::Pack,
-) -> Result<bool, GhaError> {
-    let key = pack.cache_key();
-
-    match twirp.create_cache_entry(&key).await? {
-        Reservation::AlreadyExists => {
-            // A Miss means the entry vanished between reserve and lookup
-            // (evicted); nothing to touch — the commit still goes through
-            // and the next GC heals the path.
-            if let DownloadUrl::Hit { url, .. } = twirp.get_download_url(&key, &[]).await? {
-                blob::get(http, &url, Some(0..1)).await?;
+    pack: chunker::Pack,
+) -> Result<(chunker::Pack, bool), GhaError> {
+    let original = pack;
+    let mut pack = original.clone();
+    let mut salt = 0;
+    loop {
+        let key = pack.cache_key();
+        match twirp.create_cache_entry(&key).await? {
+            Reservation::Created { upload_url } => {
+                twirp
+                    .upload_and_finalize(http, &key, upload_url, pack.data.clone())
+                    .await?;
+                return Ok((pack, true));
             }
-            Ok(false)
-        }
-        Reservation::Created { upload_url } => {
-            twirp
-                .upload_and_finalize(http, &key, upload_url, pack.data.clone())
-                .await?;
-            Ok(true)
+            Reservation::AlreadyExists => {
+                if let DownloadUrl::Hit { url, .. } = twirp.get_download_url(&key, &[]).await? {
+                    blob::get(http, &url, Some(0..1)).await?;
+                    return Ok((pack, false));
+                }
+                if salt == UNREADABLE_PACK_RETRIES {
+                    return Err(GhaError::InvalidResponse(format!(
+                        "pack key {key} exists but is not readable from this ref, \
+                         even after {salt} salted re-uploads"
+                    )));
+                }
+                salt += 1;
+                eprintln!(
+                    "hestia: pack key {key} exists but is not readable from this ref; \
+                     re-uploading under a salted key"
+                );
+                pack = original.salted(salt);
+            }
         }
     }
 }
@@ -321,9 +344,17 @@ impl PipelineContext {
             Some(store) => store.versioned(),
             None => (0, Manifest::new()),
         };
+        // Packs this daemon could not read. Nothing listed in them counts as
+        // cached: their paths are pushed again, their chunks re-packed.
+        let gone = match &self.publish {
+            Some(store) => store.missing_packs(),
+            None => BTreeSet::new(),
+        };
         // `current` is the basis for every dedup decision below; the commit
         // at the end must include all of it (see the merge closure).
-        let current = loaded.merge(known);
+        let mut current = loaded.merge(known);
+        let pruned = gone.iter().any(|pack| current.packs.contains_key(pack));
+        current.drop_packs(&gone);
         // Reservation floor: never reserve at or below a version we have
         // already seen, even when commit-time lookups regress below it
         // (non-monotonic eventually consistent reads).
@@ -593,8 +624,8 @@ impl PipelineContext {
                 rx.recv().await.map(|pack| (pack, rx))
             });
             pack_stream
-                .map(|mut pack| async move {
-                    let uploaded = upload_pack(&self.twirp, &self.http, &pack).await?;
+                .map(|pack| async move {
+                    let (mut pack, uploaded) = upload_pack(&self.twirp, &self.http, pack).await?;
                     // Only metadata is read after upload; dropping the blob
                     // here keeps peak memory bounded by the in-flight packs
                     // instead of growing with the drain's total compressed
@@ -653,6 +684,12 @@ impl PipelineContext {
         }
         delta.paths.extend(bumped);
 
+        // A pack stored again under its old key is readable now.
+        let gone: BTreeSet<_> = gone
+            .into_iter()
+            .filter(|pack| !delta.packs.contains_key(pack))
+            .collect();
+
         if delta.paths.is_empty() && root_paths.is_empty() {
             // Everything was filtered out; nothing worth a manifest version.
             return Ok(stats);
@@ -675,7 +712,7 @@ impl PipelineContext {
         // shorter than the root TTL, so the stale clock cannot expire the
         // root. Without a run id (local builds) always commit, because the
         // clock drives root-TTL liveness in GC.
-        let refresh_only = {
+        let refresh_only = !pruned && {
             let mut probe = current.clone().merge(delta.clone());
             match (
                 probe.roots.get_mut(&self.root_key),
@@ -703,10 +740,12 @@ impl PipelineContext {
             .save_with_floor(floor, |existing| {
                 // A corrupt base manifest is replaced, not merged with: the
                 // commit must not fail because of it (never crash CI).
-                let base = match existing {
+                let mut base = match existing {
                     Some(entry) => decode_manifest_or_empty(&entry.data),
                     None => Manifest::new(),
                 };
+                // Without this the merge would restore what `current` dropped.
+                base.drop_packs(&gone);
                 // `current` covers the gap when `existing` is a stale read:
                 // the commit must contain everything the dedup decisions
                 // above were based on. Merging anything less can drop a
@@ -729,6 +768,7 @@ impl PipelineContext {
         // paths, since the merge ran against the latest visible version).
         if let (Some(store), Some(manifest)) = (&self.publish, committed) {
             store.set_version(manifest, version);
+            store.packs_stored(delta.packs.keys().copied());
         }
 
         Ok(stats)

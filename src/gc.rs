@@ -984,9 +984,9 @@ impl GcContext {
         survived: &BTreeMap<ChunkHash, u32>,
         output: &mut RepackOutput,
     ) -> Result<(), Error> {
-        let pack = builder.finish();
         // A CAS no-op (pack already exists) is touched inside upload_pack.
-        if upload_pack(&self.twirp, &self.http, &pack).await? {
+        let (pack, uploaded) = upload_pack(&self.twirp, &self.http, builder.finish()).await?;
+        if uploaded {
             output.uploaded += pack.data.len() as u64;
         }
         output.packs.insert(

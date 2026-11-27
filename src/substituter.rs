@@ -187,6 +187,11 @@ impl ManifestView {
 #[derive(Clone, Default)]
 pub struct ManifestStore {
     inner: Arc<RwLock<Arc<ManifestView>>>,
+    /// Every pack this daemon found unreadable, across manifest
+    /// replacements. The drain drops them from the manifest it commits, so
+    /// the affected paths are pushed again instead of being skipped as
+    /// already cached.
+    missing_packs: Arc<Mutex<BTreeSet<PackHash>>>,
 }
 
 impl ManifestStore {
@@ -227,6 +232,34 @@ impl ManifestStore {
 
     fn view(&self) -> Arc<ManifestView> {
         Arc::clone(&self.inner.read().expect("manifest lock poisoned"))
+    }
+
+    /// Record that `pack`, referenced by `view`, cannot be read.
+    fn mark_pack_missing(&self, view: &ManifestView, pack: PackHash) {
+        view.mark_pack_missing(pack);
+        self.missing_packs
+            .lock()
+            .expect("missing pack set poisoned")
+            .insert(pack);
+    }
+
+    /// Packs found unreadable since startup and not stored again since.
+    pub fn missing_packs(&self) -> BTreeSet<PackHash> {
+        self.missing_packs
+            .lock()
+            .expect("missing pack set poisoned")
+            .clone()
+    }
+
+    /// Forget `packs` as missing: this daemon just stored them readably.
+    pub fn packs_stored(&self, packs: impl IntoIterator<Item = PackHash>) {
+        let mut missing = self
+            .missing_packs
+            .lock()
+            .expect("missing pack set poisoned");
+        for pack in packs {
+            missing.remove(&pack);
+        }
     }
 
     /// SaveMutable version of the served manifest (0 = none loaded yet).
@@ -595,6 +628,10 @@ fn chunks_in_range<'a>(
         .copied()
 }
 
+/// Packs younger than this are never judged evicted from a REST listing
+/// (the same recency guard gc applies).
+const LISTING_LAG_GUARD_SECS: u64 = 60 * 60;
+
 /// Mark manifest packs missing from one REST listing of `pack-*` entries
 /// as evicted. Bails out above `max_entries`: a partial listing can prove
 /// presence but never absence. Errors are logged, not fatal: the NAR
@@ -621,10 +658,22 @@ pub async fn verify_packs(rest: &RestClient, store: &ManifestStore, max_entries:
         }
     };
     let present: BTreeSet<&str> = listed.iter().map(|entry| entry.key.as_str()).collect();
+    let now = crate::pipeline::now_unix();
     let mut evicted = 0usize;
     for pack in view.pack_index.keys() {
         if !present.contains(pack_cache_key(pack).as_str()) {
-            view.mark_pack_missing(*pack);
+            // The listing lags behind concurrent uploads: a young pack is
+            // only skipped when serving, never dropped from the manifest.
+            let young = view
+                .manifest
+                .packs
+                .get(pack)
+                .is_some_and(|info| now.saturating_sub(info.created) <= LISTING_LAG_GUARD_SECS);
+            if young {
+                view.mark_pack_missing(*pack);
+            } else {
+                store.mark_pack_missing(&view, *pack);
+            }
             evicted += 1;
         }
     }
@@ -902,7 +951,7 @@ async fn nar(
             Err(err) => {
                 // Later narinfos for paths in this pack miss upfront.
                 if let FetchError::PackUnavailable(pack) = err {
-                    manifest_view.mark_pack_missing(pack);
+                    state.manifest.mark_pack_missing(&manifest_view, pack);
                 }
                 eprintln!("hestia substituter: cannot serve NAR for {path_hash}: {err}");
                 return StatusCode::NOT_FOUND.into_response();
